@@ -10,6 +10,7 @@ import (
 	"io/ioutil"
 	"os"
 	"regexp"
+	"sync"
 
 	"github.com/cweill/gotests"
 )
@@ -17,16 +18,17 @@ import (
 const newFilePerm os.FileMode = 0644
 
 const (
-	specifyFlagMessage = "Please specify either the -only, -excl, -exported, or -all flag"
+	specifyFlagMessage = "Please specify either the -only, -excl, -exported, -package_test, or -all flag"
 	specifyFileMessage = "Please specify a file or directory containing the source"
 )
 
-// Set of options to use when generating tests.
+// Options contains command-line configuration for generating tests.
 type Options struct {
 	OnlyFuncs          string   // Regexp string for filter matches.
 	ExclFuncs          string   // Regexp string for excluding matches.
 	ExportedFuncs      bool     // Only include exported functions.
 	AllFuncs           bool     // Include all non-tested functions.
+	PackageTest        bool     // Generate black-box tests in the <pkg>_test package.
 	PrintInputs        bool     // Print function parameters as part of error messages.
 	Subtests           bool     // Print tests using Go 1.7 subtests
 	Parallel           bool     // Print tests that runs the subtests in parallel.
@@ -35,12 +37,19 @@ type Options struct {
 	Template           string   // Name of custom template set
 	TemplateDir        string   // Path to custom template set
 	TemplateParamsPath string   // Path to custom parameters json file(s).
+	TemplateParams     string   // Custom parameters as JSON string
 	TemplateData       [][]byte // Data slice for templates
+	UseGoCmp           bool     // Use cmp.Equal (google/go-cmp) instead of reflect.DeepEqual
+	UseAI              bool     // Generate test cases using AI
+	AIModel            string   // AI model to use
+	AIEndpoint         string   // AI API endpoint
+	AIMinCases         int      // Minimum number of test cases to generate
+	AIMaxCases         int      // Maximum number of test cases to generate
 }
 
-// Generates tests for the Go files defined in args with the given options.
-// Logs information and errors to out. By default outputs generated tests to
-// out unless specified by opt.
+// Run generates tests for the Go files defined in args with the given options.
+// It logs information and errors to out. By default, it outputs generated tests to
+// out unless WriteOutput is specified in opts.
 func Run(out io.Writer, args []string, opts *Options) {
 	if opts == nil {
 		opts = &Options{}
@@ -59,7 +68,7 @@ func Run(out io.Writer, args []string, opts *Options) {
 }
 
 func parseOptions(out io.Writer, opt *Options) *gotests.Options {
-	if opt.OnlyFuncs == "" && opt.ExclFuncs == "" && !opt.ExportedFuncs && !opt.AllFuncs {
+	if opt.OnlyFuncs == "" && opt.ExclFuncs == "" && !opt.ExportedFuncs && !opt.AllFuncs && !opt.PackageTest {
 		fmt.Fprintln(out, specifyFlagMessage)
 		return nil
 	}
@@ -75,6 +84,17 @@ func parseOptions(out io.Writer, opt *Options) *gotests.Options {
 	}
 
 	templateParams := map[string]interface{}{}
+
+	// Parse template params from JSON string if provided
+	if opt.TemplateParams != "" {
+		err := json.Unmarshal([]byte(opt.TemplateParams), &templateParams)
+		if err != nil {
+			fmt.Fprintf(out, "Failed to unmarshal template_params JSON: %s", err)
+			return nil
+		}
+	}
+
+	// Parse template params from file if provided (takes precedence)
 	jfile := opt.TemplateParamsPath
 	if jfile != "" {
 		buf, err := ioutil.ReadFile(jfile)
@@ -90,10 +110,20 @@ func parseOptions(out io.Writer, opt *Options) *gotests.Options {
 		}
 	}
 
+	// Tests for several files are generated concurrently.
+	var mu sync.Mutex
+	onSkip := func(s gotests.SkippedFunction) {
+		mu.Lock()
+		defer mu.Unlock()
+		fmt.Fprintf(out, "Skipped %s: %s\n", s.Name, s.Reason)
+	}
+
 	return &gotests.Options{
+		OnSkip:         onSkip,
 		Only:           onlyRE,
 		Exclude:        exclRE,
 		Exported:       opt.ExportedFuncs,
+		PackageTest:    opt.PackageTest,
 		PrintInputs:    opt.PrintInputs,
 		Subtests:       opt.Subtests,
 		Parallel:       opt.Parallel,
@@ -102,6 +132,12 @@ func parseOptions(out io.Writer, opt *Options) *gotests.Options {
 		TemplateDir:    opt.TemplateDir,
 		TemplateParams: templateParams,
 		TemplateData:   opt.TemplateData,
+		UseGoCmp:       opt.UseGoCmp,
+		UseAI:          opt.UseAI,
+		AIModel:        opt.AIModel,
+		AIEndpoint:     opt.AIEndpoint,
+		AIMinCases:     opt.AIMinCases,
+		AIMaxCases:     opt.AIMaxCases,
 	}
 }
 

@@ -2,58 +2,90 @@ name: Go
 
 on:
   push:
-    branches: [ master, develop ]
+    branches: [master, develop]
   pull_request:
-    branches: [ master, develop ]
+    branches: [master, develop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: go-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  GOTOOLCHAIN: local
 
 jobs:
-
   test:
-    name: Test
+    name: Test (${{ matrix.go }})
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
+      fail-fast: false
       matrix:
-        go: [ 1.16.x, 1.15.x, 1.14.x, 1.13.x, 1.12.x, 1.11.x, 1.10.x, 1.9.x ]
-    env:
-      GOPATH: ${{ github.workspace }}
-      GO111MODULE: auto
-    defaults:
-      run:
-        working-directory: ${{ env.GOPATH }}/src/github.com/cweill/gotests
+        go: [minimum, stable]
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read minimum Go version
+        id: minimum
+        run: |
+          version=$(awk '$1 == "go" { print $2 }' go.mod)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ matrix.go == 'minimum' && steps.minimum.outputs.version || 'stable' }}
+      - run: go version
+      - run: go test -count=1 -timeout=5m ./...
+      - run: git diff --exit-code -- go.mod go.sum
 
-    - name: Set up Go 1.x
-      uses: actions/setup-go@v2
-      with:
-        go-version: ${{ matrix.go }}
+  quality:
+    name: Formatting, vet, and workflow validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+      - run: bash scripts/check.sh
+      - run: node --test .github/scripts/*.test.cjs
+      - name: Validate workflows
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -shellcheck=""
 
-    - name: Check out code
-      uses: actions/checkout@v2
-      with:
-        path: ${{ env.GOPATH }}/src/github.com/cweill/gotests
+  race:
+    name: Race tests and coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+      - run: go test -race -count=1 -timeout=5m -covermode=atomic -coverprofile=coverage.out ./...
+      - continue-on-error: true
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: coverage.out
+          fail_ci_if_error: false
 
-    - name: Get Dependencies (github.com/golang.org/x/tools/imports)
-      run: go get -v ./...
-
-    - name: Test
-      run: |
-        go test -v ./...
-
-    - name: Coverage Dependencies
-      if: matrix.go == '1.16.x'
-      run: |
-        go get github.com/mattn/goveralls
-        go get -v ./...
-
-
-    - name: Coverage Reporting Generation
-      if: matrix.go == '1.16.x'
-      run: |
-        export PKGS=$(go list ./... | grep -vE "(gotests/gotests|.*data|templates)" | tr -s '\n' ',' | sed 's/.\{1\}$//')
-        go test -v -covermode=count -coverpkg=$PKGS -coverprofile=coverage.cov
-
-    - name: Coverage - Sending Report to Coveral
-      if: matrix.go == '1.16.x'
-      run: $GOPATH/bin/goveralls -coverprofile=coverage.cov -service=github
-      env:
-        COVERALLS_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  ci:
+    name: CI
+    if: always()
+    needs: [test, quality, race]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Require every deterministic check
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          node -e 'const jobs = Object.values(JSON.parse(process.env.RESULTS)); if (!jobs.every(job => job.result === "success")) process.exit(1)'

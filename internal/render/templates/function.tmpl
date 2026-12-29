@@ -2,6 +2,9 @@
 {{- $f := .}}
 
 func {{.TestName}}(t *testing.T) {
+	{{- if .Parallel}}
+	t.Parallel()
+	{{- end}}
 	{{- with .Receiver}}
 		{{- if .IsStruct}}
 			{{- if .Fields}}
@@ -16,7 +19,7 @@ func {{.TestName}}(t *testing.T) {
 	{{- if .TestParameters}}
 	type args struct {
 		{{- range .TestParameters}}
-				{{Param .}} {{.Type}}
+				{{Param .}} {{FieldType $ .}}
 		{{- end}}
 	}
 	{{- end}}
@@ -26,31 +29,64 @@ func {{.TestName}}(t *testing.T) {
 			{{- if and .IsStruct .Fields}}
 				fields fields
 			{{- else}}
-				{{Receiver .}} {{.Type}}
+				{{Receiver .}} {{if $.PackageTest}}{{if .Type.IsStar}}*{{end}}{{ReceiverType $ .}}{{else}}{{FieldType $ .Field}}{{end}}
 			{{- end}}
 		{{- end}}
 		{{- if .TestParameters}}
 			args args
 		{{- end}}
 		{{- range .TestResults}}
-			{{Want .}} {{.Type}}
+			{{Want .}} {{FieldType $ .}}
 		{{- end}}
 		{{- if .ReturnsError}}
 			wantErr bool
 		{{- end}}
 	}{
+		{{- if .AIGeneratedCases}}
+		{{- $fn := . -}}
+		{{- range $i, $tc := .AIGeneratedCases}}
+		{{if $fn.Named}}{{printf "%q" $tc.Name}}: {{end}}{
+			{{- if $fn.Named}}{{else}}
+			name: {{printf "%q" $tc.Name}},
+			{{- end}}
+			{{- with $fn.Receiver}}
+				{{- if and .IsStruct .Fields}}
+			fields: fields{
+				{{- range .Fields}}
+				{{Field .}}: nil, // TODO: Initialize from AI case
+				{{- end}}
+			},
+				{{- else}}
+			{{Receiver .}}: nil, // TODO: Initialize receiver from AI case
+				{{- end}}
+			{{- end}}
+			{{- if $fn.TestParameters}}
+			args: args{
+				{{- range $param := $fn.TestParameters}}
+				{{Param $param}}: {{index $tc.Args (Param $param)}},
+				{{- end}}
+			},
+			{{- end}}
+			{{- range $result := $fn.TestResults}}
+			{{Want $result}}: {{index $tc.Want (Want $result)}},
+			{{- end}}
+			{{- if $fn.ReturnsError}}
+			wantErr: {{$tc.WantErr}},
+			{{- end}}
+		},
+		{{- end}}
+		{{- else}}
 		// TODO: Add test cases.
+		{{- end}}
 	}
 	for {{if (or .Subtests (not .IsNaked))}} {{if .Named}}name{{else}}_{{end}}, tt := {{end}} range tests {
 		{{- if .Subtests}}
-		{{- if .Parallel}}tt := tt;{{end}}
-		{{- if and .Parallel .Named}}name := name;{{ end }}
 		t.Run({{if .Named}}name{{else}}tt.name{{end}}, func(t *testing.T) {
 			{{- if .Parallel}}t.Parallel(){{end}}
 		{{- end}}
 			{{- with .Receiver}}
 				{{- if .IsStruct}}
-					{{Receiver .}} := {{if .Type.IsStar}}&{{end}}{{.Type.Value}}{
+					{{Receiver .}} := {{if .Type.IsStar}}&{{end}}{{ReceiverType $ .}}{
 					{{- range .Fields}}
 						{{.Name}}: tt.fields.{{Field .}},
 					{{- end}}
@@ -67,21 +103,36 @@ func {{.TestName}}(t *testing.T) {
 			{{- end}}
 			{{- if .ReturnsError}}
 				if {{if .OnlyReturnsError}} err := {{template "call" $f}}; {{end}} (err != nil) != tt.wantErr {
-					t.Errorf("{{template "message" $f}} error = %v, wantErr %v", {{template "inputs" $f}} err, tt.wantErr)
-					{{- if .TestResults}}
-						{{if .Subtests }}return{{else}}continue{{end}}
+					t.{{if and .TestResults .Subtests}}Fatalf{{else}}Errorf{{end}}("{{template "message" $f}} error = %v, wantErr %v", {{template "inputs" $f}} err, tt.wantErr)
+					{{- if and .TestResults (not .Subtests)}}
+						continue
 					{{- end}}
 				}
+				{{- if .TestResults}}
+				if tt.wantErr {
+					{{if .Subtests}}return{{else}}continue{{end}}
+				}
+				{{- end}}
 			{{- end}}
 			{{- range .TestResults}}
 				{{- if .IsWriter}}
 					if {{Got .}} := {{Param .}}.String(); {{Got .}} != tt.{{Want .}} {
 				{{- else if .IsBasicType}}
 					if {{if $f.OnlyReturnsOneValue}}{{Got .}} := {{template "inline" $f}}; {{end}} {{Got .}} != tt.{{Want .}} {
+				{{- else if $f.UseGoCmp}}
+					if {{if $f.OnlyReturnsOneValue}}{{Got .}} := {{template "inline" $f}}; {{end}} !cmp.Equal(tt.{{Want .}}, {{Got .}}) {
 				{{- else}}
 					if {{if $f.OnlyReturnsOneValue}}{{Got .}} := {{template "inline" $f}}; {{end}} !reflect.DeepEqual({{Got .}}, tt.{{Want .}}) {
 				{{- end}}
+				{{- if $f.UseGoCmp}}
+					{{- if not .IsBasicType}}
+				t.Errorf("{{template "message" $f}} {{if $f.ReturnsMultiple}}{{Got .}} {{end}}= %v, want %v\ndiff=%s", {{template "inputs" $f}} {{Got .}}, tt.{{Want .}}, cmp.Diff(tt.{{Want .}}, {{Got .}}))
+					{{- else}}
 				t.Errorf("{{template "message" $f}} {{if $f.ReturnsMultiple}}{{Got .}} {{end}}= %v, want %v", {{template "inputs" $f}} {{Got .}}, tt.{{Want .}})
+					{{- end}}
+				{{- else}}
+				t.Errorf("{{template "message" $f}} {{if $f.ReturnsMultiple}}{{Got .}} {{end}}= %v, want %v", {{template "inputs" $f}} {{Got .}}, tt.{{Want .}})
+				{{- end}}
 				}
 			{{- end}}
 		{{- if .Subtests }} }) {{- end -}}

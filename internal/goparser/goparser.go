@@ -10,23 +10,28 @@ import (
 	"go/token"
 	"go/types"
 	"io/ioutil"
+	"strconv"
 	"strings"
+
+	"golang.org/x/tools/go/ast/astutil"
 
 	"github.com/cweill/gotests/internal/models"
 )
 
-// ErrEmptyFile represents an empty file error.
+// ErrEmptyFile is returned when attempting to parse an empty Go source file.
 var ErrEmptyFile = errors.New("file is empty")
 
-// Result representats a parsed Go file.
+// Result represents a parsed Go file containing the header information and function signatures.
 type Result struct {
 	// The package name and imports of a Go file.
 	Header *models.Header
 	// All the functions and methods in a Go file.
 	Funcs []*models.Function
+	// Names of the types declared in the file's package.
+	TypeNames map[string]bool
 }
 
-// Parser can parse Go files.
+// Parser parses Go source files into domain models for test generation.
 type Parser struct {
 	// The importer to resolve packages from import paths.
 	Importer types.Importer
@@ -48,15 +53,23 @@ func (p *Parser) Parse(srcPath string, files []models.Path) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Result{
+	result := &Result{
 		Header: &models.Header{
 			Comments: parsePkgComment(f, f.Package),
 			Package:  f.Name.String(),
 			Imports:  parseImports(f.Imports),
 			Code:     goCode(b, f),
 		},
-		Funcs: p.parseFunctions(fset, f, fs),
-	}, nil
+		Funcs:     p.parseFunctions(fset, f, fs, b),
+		TypeNames: typeNames(append([]*ast.File{f}, fs...)),
+	}
+	if models.Path(srcPath).IsTestPath() {
+		setImportGroups(fset, f.Imports, result.Header.Imports)
+	}
+	for _, v := range fs {
+		result.Header.Imports = append(result.Header.Imports, parseImports(v.Imports)...)
+	}
+	return result, nil
 }
 
 func (p *Parser) readFile(srcPath string) ([]byte, error) {
@@ -94,17 +107,104 @@ func (p *Parser) parseFiles(fset *token.FileSet, f *ast.File, files []models.Pat
 	return fs, nil
 }
 
-func (p *Parser) parseFunctions(fset *token.FileSet, f *ast.File, fs []*ast.File) []*models.Function {
+func (p *Parser) parseFunctions(fset *token.FileSet, f *ast.File, fs []*ast.File, src []byte) []*models.Function {
 	ul, el := p.parseTypes(fset, fs)
+	// Parse type declarations to extract type parameters
+	typeParams := p.parseTypeDecls(f, fs)
 	var funcs []*models.Function
 	for _, d := range f.Decls {
 		fDecl, ok := d.(*ast.FuncDecl)
 		if !ok {
 			continue
 		}
-		funcs = append(funcs, parseFunc(fDecl, ul, el))
+		fn := parseFunc(fDecl, ul, el, typeParams)
+		fn.IsBenchmark = hasBenchmarkParameter(fn, f.Imports)
+		// Extract function body source code for AI context
+		if fDecl.Body != nil {
+			fn.Body = extractFunctionBody(fset, fDecl, src)
+		}
+		funcs = append(funcs, fn)
 	}
 	return funcs
+}
+
+// hasBenchmarkParameter resolves the testing import in the function's own file.
+// Imports from other files cannot determine the meaning of a local qualifier.
+func hasBenchmarkParameter(fn *models.Function, imports []*ast.ImportSpec) bool {
+	if len(fn.Parameters) == 0 || fn.Parameters[0].Type == nil {
+		return false
+	}
+	for _, imp := range imports {
+		importPath, err := strconv.Unquote(imp.Path.Value)
+		if err != nil || importPath != "testing" {
+			continue
+		}
+		name := "testing"
+		if imp.Name != nil {
+			name = imp.Name.Name
+		}
+		switch name {
+		case "_":
+			continue
+		case ".":
+			return fn.Parameters[0].Type.String() == "*B"
+		default:
+			return fn.Parameters[0].Type.String() == "*"+name+".B"
+		}
+	}
+	return false
+}
+
+// typeNames returns the names of the package-level types declared in files.
+func typeNames(files []*ast.File) map[string]bool {
+	names := make(map[string]bool)
+	for _, file := range files {
+		for _, d := range file.Decls {
+			genDecl, ok := d.(*ast.GenDecl)
+			if !ok || genDecl.Tok != token.TYPE {
+				continue
+			}
+			for _, spec := range genDecl.Specs {
+				names[spec.(*ast.TypeSpec).Name.Name] = true
+			}
+		}
+	}
+	return names
+}
+
+// parseTypeDecls extracts type parameters from type declarations
+// Returns a map from type name to its type parameters
+func (p *Parser) parseTypeDecls(f *ast.File, fs []*ast.File) map[string][]*models.TypeParam {
+	typeParams := make(map[string][]*models.TypeParam)
+
+	// Parse the main file and all related files
+	allFiles := append([]*ast.File{f}, fs...)
+
+	for _, file := range allFiles {
+		for _, d := range file.Decls {
+			genDecl, ok := d.(*ast.GenDecl)
+			if !ok {
+				continue
+			}
+
+			for _, spec := range genDecl.Specs {
+				typeSpec, ok := spec.(*ast.TypeSpec)
+				if !ok {
+					continue
+				}
+
+				// Extract type parameters if present
+				if typeSpec.TypeParams != nil {
+					tps := parseTypeParams(typeSpec.TypeParams)
+					if len(tps) > 0 {
+						typeParams[typeSpec.Name.Name] = tps
+					}
+				}
+			}
+		}
+	}
+
+	return typeParams
 }
 
 func (p *Parser) parseTypes(fset *token.FileSet, fs []*ast.File) (map[string]types.Type, map[*types.Struct]ast.Expr) {
@@ -130,6 +230,19 @@ func (p *Parser) parseTypes(fset *token.FileSet, fs []*ast.File) (map[string]typ
 		}
 	}
 	return ul, el
+}
+
+// extractFunctionBody extracts the source code of a function body including the braces.
+func extractFunctionBody(fset *token.FileSet, fDecl *ast.FuncDecl, src []byte) string {
+	if fDecl.Body == nil {
+		return ""
+	}
+	start := fset.Position(fDecl.Body.Lbrace).Offset
+	end := fset.Position(fDecl.Body.Rbrace).Offset + 1 // Include the closing brace
+	if start >= 0 && end <= len(src) && start < end {
+		return string(src[start:end])
+	}
+	return ""
 }
 
 func parsePkgComment(f *ast.File, pkgPos token.Pos) []string {
@@ -177,13 +290,29 @@ func goCode(b []byte, f *ast.File) []byte {
 	return b[furthestPos:]
 }
 
-func parseFunc(fDecl *ast.FuncDecl, ul map[string]types.Type, el map[*types.Struct]ast.Expr) *models.Function {
+func parseFunc(fDecl *ast.FuncDecl, ul map[string]types.Type, el map[*types.Struct]ast.Expr, typeParams map[string][]*models.TypeParam) *models.Function {
 	f := &models.Function{
 		Name:       fDecl.Name.String(),
 		IsExported: fDecl.Name.IsExported(),
 		Receiver:   parseReceiver(fDecl.Recv, ul, el),
 		Parameters: parseFieldList(fDecl.Type.Params, ul),
+		TypeParams: parseTypeParams(fDecl.Type.TypeParams),
 	}
+
+	// For methods on generic types, extract type parameters from the receiver type
+	if f.Receiver != nil && f.Receiver.Type != nil {
+		// Extract the base type name from receiver type (e.g., "Set" from "*Set[T]" or "Set[T]")
+		typeName := extractBaseTypeName(f.Receiver.Type.Value)
+		if tps, ok := typeParams[typeName]; ok {
+			// Use the type's type parameters, under the names the method gives them
+			f.TypeParams = tps
+			if names := receiverTypeParamNames(fDecl, tps); names != nil {
+				f.TypeParams = renameTypeParams(tps, names)
+				f.Receiver.Type.Value = typeName + "[" + strings.Join(names, ", ") + "]"
+			}
+		}
+	}
+
 	fs := parseFieldList(fDecl.Type.Results, ul)
 	i := 0
 	for _, fi := range fs {
@@ -196,6 +325,109 @@ func parseFunc(fDecl *ast.FuncDecl, ul map[string]types.Type, el map[*types.Stru
 		i++
 	}
 	return f
+}
+
+// receiverTypeParamNames returns the names that a method's receiver gives to tps, the type
+// parameters of its type, e.g. [V] for func (n *Node[V]) Get() on type Node[T any].
+// A blank name gets a name that the method doesn't use, because Node[_] is only valid in a
+// receiver. It returns nil if the receiver doesn't name every type parameter.
+func receiverTypeParamNames(fDecl *ast.FuncDecl, tps []*models.TypeParam) []string {
+	expr := fDecl.Recv.List[0].Type
+	if star, ok := expr.(*ast.StarExpr); ok {
+		expr = star.X
+	}
+	var args []ast.Expr
+	switch v := expr.(type) {
+	case *ast.IndexExpr:
+		args = []ast.Expr{v.Index}
+	case *ast.IndexListExpr:
+		args = v.Indices
+	}
+	if len(args) != len(tps) {
+		return nil
+	}
+
+	used := make(map[string]bool)
+	ast.Inspect(fDecl.Type, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok {
+			used[id.Name] = true
+		}
+		return true
+	})
+	names := make([]string, len(args))
+	for i, arg := range args {
+		id, ok := arg.(*ast.Ident)
+		if !ok {
+			return nil
+		}
+		names[i] = id.Name
+		used[id.Name] = true
+	}
+	for i, name := range names {
+		if name != "_" {
+			continue
+		}
+		name = tps[i].Name
+		for used[name] {
+			name += "_"
+		}
+		names[i] = name
+		used[name] = true
+	}
+	return names
+}
+
+// renameTypeParams returns a copy of tps with the given names, which are also
+// used in constraints that refer to other type parameters.
+func renameTypeParams(tps []*models.TypeParam, names []string) []*models.TypeParam {
+	mapping := make(map[string]string, len(tps))
+	for i, tp := range tps {
+		mapping[tp.Name] = names[i]
+	}
+	renamed := make([]*models.TypeParam, len(tps))
+	for i, tp := range tps {
+		renamed[i] = &models.TypeParam{
+			Name:       names[i],
+			Constraint: renameIdents(tp.Constraint, mapping),
+		}
+	}
+	return renamed
+}
+
+// renameIdents renames the types in an expression. It leaves selectors such as
+// pkg.T and the names of methods, fields and parameters alone.
+func renameIdents(expr string, mapping map[string]string) string {
+	e, err := parser.ParseExpr(expr)
+	if err != nil {
+		return expr
+	}
+	astutil.Apply(e, func(c *astutil.Cursor) bool {
+		switch n := c.Node().(type) {
+		case *ast.SelectorExpr:
+			return false
+		case *ast.Ident:
+			if _, ok := c.Parent().(*ast.Field); ok && c.Name() == "Names" {
+				return true
+			}
+			if name, ok := mapping[n.Name]; ok {
+				n.Name = name
+			}
+		}
+		return true
+	}, nil)
+	return types.ExprString(e)
+}
+
+// extractBaseTypeName extracts the base type name from a receiver type string
+// Examples: "*Set[T]" -> "Set", "Set[T]" -> "Set", "Map[K,V]" -> "Map", "*Foo" -> "Foo"
+func extractBaseTypeName(typeStr string) string {
+	// Remove pointer prefix
+	typeStr = strings.TrimPrefix(typeStr, "*")
+	// Find the opening bracket for type parameters
+	if idx := strings.Index(typeStr, "["); idx != -1 {
+		return typeStr[:idx]
+	}
+	return typeStr
 }
 
 func parseImports(imps []*ast.ImportSpec) []*models.Import {
@@ -211,6 +443,26 @@ func parseImports(imps []*ast.ImportSpec) []*models.Import {
 		})
 	}
 	return is
+}
+
+// setImportGroups numbers the groups of imports separated by blank lines.
+func setImportGroups(fset *token.FileSet, specs []*ast.ImportSpec, imps []*models.Import) {
+	group, prevLine := 0, 0
+	for i, spec := range specs {
+		start := spec.Pos()
+		if spec.Doc != nil {
+			start = spec.Doc.Pos()
+		}
+		if i == 0 || fset.Position(start).Line > prevLine+1 {
+			group++
+		}
+		imps[i].Group = group
+		end := spec.End()
+		if spec.Comment != nil {
+			end = spec.Comment.End()
+		}
+		prevLine = fset.Position(end).Line
+	}
 }
 
 func parseReceiver(fl *ast.FieldList, ul map[string]types.Type, el map[*types.Struct]ast.Expr) *models.Receiver {
@@ -309,4 +561,23 @@ func underlying(val string, ul map[string]types.Type) string {
 		return ul[val].String()
 	}
 	return ""
+}
+
+func parseTypeParams(fl *ast.FieldList) []*models.TypeParam {
+	if fl == nil {
+		return nil
+	}
+	var tps []*models.TypeParam
+	for _, f := range fl.List {
+		// Extract constraint as string
+		constraint := types.ExprString(f.Type)
+		// Each field can have multiple names (e.g., T, U any)
+		for _, name := range f.Names {
+			tps = append(tps, &models.TypeParam{
+				Name:       name.Name,
+				Constraint: constraint,
+			})
+		}
+	}
+	return tps
 }

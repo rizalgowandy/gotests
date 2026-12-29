@@ -5,6 +5,7 @@ import (
 	"errors"
 	"go/types"
 	"io/ioutil"
+	"os"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -13,8 +14,91 @@ import (
 	"testing"
 	"unicode"
 
+	"github.com/cweill/gotests/internal/models"
 	"golang.org/x/tools/imports"
 )
+
+func TestGenerateTests_GoDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "foo.go")
+	if err := os.Mkdir(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(dir, "foo.go")
+	if err := os.WriteFile(src, []byte("package foo\nfunc Add(a, b int) int { return a + b }\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// Directories matching *.go must not be parsed as source files, whether
+	// discovered as the target's parent entry or alongside a source file.
+	if err := os.Mkdir(filepath.Join(dir, "nested.go"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for name, target := range map[string]string{"directory": dir, "source file": src} {
+		t.Run(name, func(t *testing.T) {
+			gts, err := GenerateTests(target, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(gts) != 1 || len(gts[0].Functions) != 1 || gts[0].Functions[0].Name != "Add" {
+				t.Fatalf("GenerateTests() = %v, want one test for Add", gts)
+			}
+			if !strings.Contains(string(gts[0].Output), "func TestAdd(t *testing.T)") {
+				t.Fatalf("missing TestAdd in generated output:\n%s", gts[0].Output)
+			}
+		})
+	}
+}
+
+func TestIsInvalidSkipsBenchmarks(t *testing.T) {
+	benchmark := &models.Function{
+		Name:        "BenchmarkGetState",
+		IsBenchmark: true,
+		Parameters: []*models.Field{
+			{Name: "b", Type: &models.Expression{Value: "testing.B", IsStar: true}},
+		},
+	}
+	if !isInvalid(benchmark) {
+		t.Error("expected benchmark function to be skipped")
+	}
+
+	regular := &models.Function{
+		Name: "GetState",
+		Parameters: []*models.Field{
+			{Name: "name", Type: &models.Expression{Value: "string"}},
+		},
+	}
+	if isInvalid(regular) {
+		t.Error("expected regular function not to be skipped")
+	}
+}
+
+func TestGenerateTestsBenchmarkImports(t *testing.T) {
+	for _, tt := range []struct {
+		name, source string
+		wantTests    bool
+	}{
+		{"default", `import "testing"; func BenchmarkExample(b *testing.B) {}`, false},
+		{"alias", `import bench "testing"; func BenchmarkExample(b *bench.B) {}`, false},
+		{"dot", `import . "testing"; func BenchmarkExample(b *B) {}`, false},
+		{"helper", `import bench "testing"; func helper(b *bench.B) {}`, false},
+		{"other package", `import testing "example.com/testing"; func Example(b *testing.B) {}`, true},
+		{"local type", `type B struct{}; func Example(b *B) {}`, true},
+		{"regular function", `func Example(s string) {}`, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			srcPath := filepath.Join(t.TempDir(), "bench.go")
+			if err := ioutil.WriteFile(srcPath, []byte("package example\n\n"+tt.source+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			generated, err := GenerateTests(srcPath, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := len(generated) > 0; got != tt.wantTests {
+				t.Fatalf("generated tests = %v, want %v", got, tt.wantTests)
+			}
+		})
+	}
+}
 
 func TestGenerateTests(t *testing.T) {
 	type args struct {
@@ -22,6 +106,7 @@ func TestGenerateTests(t *testing.T) {
 		only               *regexp.Regexp
 		excl               *regexp.Regexp
 		exported           bool
+		packageTest        bool
 		printInputs        bool
 		subtests           bool
 		parallel           bool
@@ -439,6 +524,54 @@ func TestGenerateTests(t *testing.T) {
 			want: mustReadAndFormatGoFile(t, "testdata/goldens/multiple_functions_filtering_exported.go"),
 		},
 		{
+			name: "Multiple functions filtering exported and _test package",
+			args: args{
+				srcPath:     `testdata/test_filter.go`,
+				exported:    true,
+				packageTest: true,
+				subtests:    true,
+			},
+			want: mustReadAndFormatGoFile(t, "testdata/goldens/multiple_functions_filtering_exported_with_packagetest.go"),
+		},
+		{
+			name: "_test package qualifies local types and skips untestable functions",
+			args: args{
+				srcPath:     `testdata/packagetest/shapes/shapes.go`,
+				packageTest: true,
+				subtests:    true,
+			},
+			want: mustReadAndFormatGoFile(t, "testdata/goldens/package_test_shapes.go"),
+		},
+		{
+			name: "_test package with testify template",
+			args: args{
+				srcPath:     `testdata/packagetest/shapes/shapes.go`,
+				excl:        regexp.MustCompile(`^Max$`), // testify templates do not support generics.
+				packageTest: true,
+				subtests:    true,
+				template:    "testify",
+			},
+			want: mustReadAndFormatGoFile(t, "testdata/goldens/package_test_shapes_testify.go"),
+		},
+		{
+			name: "Existing _test package test file is extended in the same package",
+			args: args{
+				srcPath:  `testdata/packagetest/external/external.go`,
+				exported: true,
+				subtests: true,
+			},
+			want: mustReadAndFormatGoFile(t, "testdata/goldens/package_test_extends_external.go"),
+		},
+		{
+			name: "_test package refuses to convert an existing internal test file",
+			args: args{
+				srcPath:     `testdata/packagetest/internal/internal.go`,
+				packageTest: true,
+			},
+			wantNoTests: true,
+			wantErr:     true,
+		},
+		{
 			name: "Multiple functions filtering exported with only",
 			args: args{
 				srcPath:  `testdata/test_filter.go`,
@@ -557,6 +690,13 @@ func TestGenerateTests(t *testing.T) {
 				srcPath: `testdata/test200.go`,
 			},
 			want: mustReadAndFormatGoFile(t, "testdata/goldens/existing_test_file_with_multiple_imports.go"),
+		},
+		{
+			name: "Existing test file with import groups",
+			args: args{
+				srcPath: `testdata/test202.go`,
+			},
+			want: mustReadAndFormatGoFile(t, "testdata/goldens/existing_test_file_with_import_groups.go"),
 		},
 		{ // WORNING: data race condition, if called with -race flag, because of structure in `internal/templates` package.
 			name: "Entire testdata directory",
@@ -891,6 +1031,7 @@ func TestGenerateTests(t *testing.T) {
 				Only:           tt.args.only,
 				Exclude:        tt.args.excl,
 				Exported:       tt.args.exported,
+				PackageTest:    tt.args.packageTest,
 				PrintInputs:    tt.args.printInputs,
 				Subtests:       tt.args.subtests,
 				Parallel:       tt.args.parallel,
@@ -948,10 +1089,10 @@ func mustReadAndFormatGoFile(t *testing.T, filename string) string {
 
 func outputResult(t *testing.T, tmpDir, testName string, got []byte) {
 	tmpResult := path.Join(tmpDir, toSnakeCase(testName)+".go")
-	if err := ioutil.WriteFile(tmpResult, got, 0644); err != nil {
+	if err := ioutil.WriteFile(tmpResult, got, 0o644); err != nil {
 		t.Errorf("ioutil.WriteFile: %v", err)
 	}
-	t.Logf(tmpResult)
+	t.Logf("%s", tmpResult)
 }
 
 func loadExternalJsonFile(file string) (map[string]interface{}, error) {
@@ -1019,4 +1160,39 @@ type fakeImporter struct {
 
 func (f *fakeImporter) Import(path string) (*types.Package, error) {
 	return nil, f.err
+}
+
+func TestGenerateTests_TypeParamInsideTypeName(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "stamp.go")
+	code := `package stamp
+
+import "time"
+
+type Tree[T any] struct{ items []T }
+
+func Stamp[T any](at time.Time, value T) time.Time { return at }
+
+func (tr *Tree[T]) Add(at time.Time, value T) {}
+`
+	if err := os.WriteFile(src, []byte(code), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gts, err := GenerateTests(src, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gts) != 1 {
+		t.Fatalf("GenerateTests() returned %d results, want 1", len(gts))
+	}
+	got := string(gts[0].Output)
+	for _, want := range []string{`"time"`, "time.Time", "Tree[int]", "value int"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("generated test does not contain %q:\n%s", want, got)
+		}
+	}
+	for _, bad := range []string{"time.intime", "intree"} {
+		if strings.Contains(got, bad) {
+			t.Errorf("generated test contains %q:\n%s", bad, got)
+		}
+	}
 }
